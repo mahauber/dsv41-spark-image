@@ -22,6 +22,18 @@ binary image they cannot trace. The image contains no model weights.
 published v32 image. The build fails when one of them differs. Compiled libraries are not
 compared, because compilers do not produce identical bytes on different machines.
 
+On top of v32, `patches/` adds fixes from newer vLLM releases:
+
+| Patch | Effect |
+|---|---|
+| `0001` | V4.1 prompt encoder of vLLM v0.35.0: control tokens in client text stay plain text, as in DeepSeek's 1214 reference encoder; tool search, `continue_final_message` and empty content lists work |
+| `0002` | The `<｜DSML｜ tool_calls>` opener is parsed as a tool call (vLLM #62517) |
+| `0003` | The output lexer runs in linear time (vLLM #69500) |
+
+`hack/test-image.sh` checks that the encoder produces the same token IDs as DeepSeek's
+reference in `tests/reference/` (MIT). Known gap: with thinking on, a reply that continues
+a final assistant message is still reported as reasoning.
+
 Each pushed image carries a build provenance attestation:
 
 ```bash
