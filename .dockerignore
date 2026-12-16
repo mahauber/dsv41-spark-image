@@ -2,3 +2,4 @@
 !wheels/*.whl
 !third_party
 !manifest
+!patches

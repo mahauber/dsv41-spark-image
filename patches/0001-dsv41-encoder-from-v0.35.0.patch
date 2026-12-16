@@ -1,0 +1,608 @@
+diff --git a/vllm/tokenizers/deepseek_v41.py b/vllm/tokenizers/deepseek_v41.py
+index a1449e5..57c4d95 100644
+--- a/vllm/tokenizers/deepseek_v41.py
++++ b/vllm/tokenizers/deepseek_v41.py
+@@ -2,8 +2,14 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+ import copy
++import functools
++import json
++import uuid
++from collections.abc import Callable, Iterator
+ from typing import Any
+ 
++import regex as re
++import tokenizers
+ from transformers import TokenizersBackend
+ 
+ from vllm.entrypoints.chat_utils import ChatCompletionMessageParam
+@@ -12,60 +18,268 @@ from .deepseek_v41_encoding import (
+     IMAGE_PLACEHOLDER,
+     REASONING_EFFORT_MAPPINGS,
+     encode_messages,
++    parse_tool_call_arguments,
+ )
+ from .hf import HfTokenizer, get_cached_tokenizer
+ from .protocol import TokenizerLike
+ 
++# As in deepseek-recipe, every added token in client text is plain text; images
++# come from image parts. Escaped text is wrapped in per-call sentinels.
++_ESCAPE_OPEN = "\ue000"
++_ESCAPE_CLOSE = "\ue001"
++# Message keys the encoder reads that no client may set.
++_ENCODER_KEYS = ("content_blocks", "updated_tools", "wo_eos", "_tool_references")
++
++# As in deepseek-recipe, the only special tokens that assistant content and
++# reasoning content can contain are the grounding tokens; every other added
++# token there is plain text.
++_ASSISTANT_SPECIAL_TOKENS = frozenset(
++    {
++        "<｜ref｜>",
++        "<｜/ref｜>",
++        "<｜box｜>",
++        "<｜/box｜>",
++        "<｜point｜>",
++        "<｜/point｜>",
++        "<｜polygon｜>",
++        "<｜/polygon｜>",
++    }
++)
++
++
++def _make_escape(
++    added_tokens_re: re.Pattern[str] | None, nonce: str
++) -> Callable[[Any], Any]:
++    prefix = f"{_ESCAPE_OPEN}{nonce}:"
++
++    def escape(text: Any) -> Any:
++        if text is not None and not isinstance(text, str):
++            raise ValueError(f"DeepSeek V4.1 expects text, got {type(text).__name__}")
++        if added_tokens_re is None or text is None:
++            return text
++        return added_tokens_re.sub(
++            lambda m: f"{prefix}{m.group(0)}{_ESCAPE_CLOSE}", text
++        )
++
++    return escape
++
++
++def _escape_deep(value: Any, escape: Callable[[Any], Any]) -> Any:
++    """Escape every key and string of a JSON-like value."""
++    if isinstance(value, dict):
++        return {
++            _escape_deep(k, escape): _escape_deep(v, escape) for k, v in value.items()
++        }
++    if isinstance(value, list):
++        return [_escape_deep(v, escape) for v in value]
++    return escape(value) if isinstance(value, str) else value
++
+ 
+ def _normalize_messages(
+     messages: list[ChatCompletionMessageParam],
++    escape: Callable[[Any], Any],
++    escape_assistant: Callable[[Any], Any],
+ ) -> list[dict[str, Any]]:
+-    result = [dict(message) for message in copy.deepcopy(messages)]
++    # vLLM additions to the reference: Responses API part types, image_pil,
++    # tool_reference, and ValueError (400) instead of the reference's asserts.
++    # A tool_reference renders as the tool name; `_add_updated_tool_schemas`
++    # lists the referenced tools after the user turn.
++    result: list[dict[str, Any]] = []
++    for original_message in messages:
++        content = original_message.get("content")
++        if isinstance(content, Iterator):
++            original_message["content"] = list(content)
++        result.append(dict(copy.deepcopy(original_message)))
++    image_idx = 0
+     for message in result:
++        for key in _ENCODER_KEYS:
++            message.pop(key, None)
++        image_indices = message["_image_indices"] = []
+         role = message.get("role")
+         if role not in ("system", "developer", "user", "assistant", "tool"):
+             raise ValueError(f"Invalid role: {role}")
+         if "reasoning" in message:
+             message["reasoning_content"] = message["reasoning"]
++
++        # Assistant text keeps the grounding tokens, as in deepseek-recipe.
++        text_escape = escape_assistant if role == "assistant" else escape
++        if "reasoning_content" in message:
++            message["reasoning_content"] = text_escape(message["reasoning_content"])
+         content = message.get("content")
+         if isinstance(content, list):
+             parts = []
++            tool_references = []
+             for block in content:
+                 part_type = block.get("type")
+                 if part_type in ("text", "input_text", "output_text"):
+-                    parts.append(block.get("text", ""))
+-                elif part_type in ("image_url", "input_image", "image_pil"):
++                    parts.append(text_escape(block.get("text", "")))
++                elif part_type in (
++                    "image_url",
++                    "input_image",
++                    "image_pil",
++                    "image_embeds",
++                ):
+                     parts.append(IMAGE_PLACEHOLDER)
++                    image_indices.append(image_idx)
++                    image_idx += 1
++                elif part_type == "tool_reference":
++                    parts.append(escape(block.get("name", "")))
++                    tool_references.append(block.get("name", ""))
+                 else:
+                     raise ValueError(
+                         "DeepSeek V4.1 supports text and image content only; "
+                         f"got {part_type!r}"
+                     )
+             message["content"] = "\n\n".join(parts)
++            if tool_references:
++                message["_tool_references"] = tool_references
++        elif content is not None:
++            message["content"] = text_escape(content)
++        # Tool call names and arguments are plain text for every token.
++        for tool_call in message.get("tool_calls") or []:
++            function = tool_call["function"]
++            function["name"] = escape(function.get("name"))
++            # The same parsing as the encoder, so what it renders is escaped.
++            function["arguments"] = _escape_deep(
++                parse_tool_call_arguments(function.get("arguments")), escape
++            )
++
++    return result
++
++
++def _is_deferred(tool: dict[str, Any]) -> bool:
++    return bool(
++        tool.get("defer_loading") or tool.get("function", {}).get("defer_loading")
++    )
++
++
++def _tool_schema(tool: dict[str, Any]) -> dict[str, Any]:
++    function = {
++        k: v
++        for k, v in tool["function"].items()
++        if k != "defer_loading" and v is not None
++    }
++    return {"type": "function", "function": function}
++
++
++def _add_updated_tool_schemas(
++    conversation: list[dict[str, Any]], tools: list[dict[str, Any]] | None
++) -> list[dict[str, Any]]:
++    """Like deepseek-recipe, follow each user turn whose tool results reference
++    tools with a system turn listing those tools' schemas, in reference order."""
++    tools_by_name = {tool["function"]["name"]: tool for tool in tools or []}
++    result: list[dict[str, Any]] = []
++    referenced: list[dict[str, Any]] = []
++    for message, next_message in zip(conversation, [*conversation[1:], {}]):
++        result.append(message)
++        names = message.pop("_tool_references", [])
++        # Without tools (e.g. tool_choice "none"), references stay unlisted.
++        for name in names if tools else []:
++            if name not in tools_by_name:
++                raise ValueError(f"tool_reference {name!r} not found in tools")
++            referenced.append(_tool_schema(tools_by_name[name]))
++        if referenced and next_message.get("role") not in ("user", "tool"):
++            result.append(
++                {"role": "system", "content": "", "updated_tools": referenced}
++            )
++            referenced = []
+     return result
+ 
+ 
++def _compile_added_tokens_pattern(tokens: list[str]) -> re.Pattern[str] | None:
++    """Match the longest added token at each position using shared prefixes."""
++    if not tokens:
++        return None
++
++    trie: dict[str, Any] = {}
++    for token in tokens:
++        node = trie
++        for char in token:
++            node = node.setdefault(char, {})
++        node[""] = {}  # End of a token, even if the node has children.
++
++    def build(node: dict[str, Any]) -> str:
++        branches = [
++            re.escape(char) + build(child) for char, child in node.items() if char
++        ]
++        if not branches:
++            return ""
++        if "" in node:
++            # Prefer a longer token before falling back to this prefix.
++            return f"(?:{'|'.join(branches)})?"
++        return branches[0] if len(branches) == 1 else f"(?:{'|'.join(branches)})"
++
++    return re.compile(build(trie))
++
++
+ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
+     """Wrap an HF tokenizer with the V4.1 prompt encoder."""
+     wrapped = copy.copy(tokenizer)
+     added_vocab = tokenizer.get_added_vocab()
+ 
++    added_tokens_re = _compile_added_tokens_pattern(list(added_vocab))
++    assistant_tokens_re = _compile_added_tokens_pattern(
++        [t for t in added_vocab if t not in _ASSISTANT_SPECIAL_TOKENS]
++    )
++
++    @functools.cache
++    def plain_tokenizer() -> tokenizers.Tokenizer:
++        # A copy of the backend without the added vocabulary, so reserved
++        # tokens in a text are encoded as the ordinary text they spell, as in
++        # deepseek-recipe.
++        backend = getattr(tokenizer, "_tokenizer", None)
++        if backend is None:
++            raise RuntimeError(
++                "DeepSeek V4.1 needs a tokenizers-backed tokenizer to encode "
++                "reserved tokens in text as plain text"
++            )
++        spec = json.loads(backend.to_str())
++        spec["added_tokens"] = []
++        spec["truncation"] = None
++        spec["padding"] = None
++        return tokenizers.Tokenizer.from_str(json.dumps(spec))
++
+     class _DeepseekV41Tokenizer(tokenizer.__class__):  # type: ignore
+         def apply_chat_template(
+             self,
+             messages: list[ChatCompletionMessageParam],
+             tools: list[dict[str, Any]] | None = None,
++            image_order: list[int] | None = None,
+             **kwargs,
+         ) -> str | list[int]:
+             # The generic renderer's conversation has already flattened text
+             # parts with '\n'. V4.1 encodes the original messages with '\n\n'.
+-            conversation = _normalize_messages(messages)
+-            if tools:
+-                system = next((m for m in conversation if m["role"] == "system"), None)
++            nonce = uuid.uuid4().hex
++            escape = _make_escape(added_tokens_re, nonce)
++            conversation = _normalize_messages(
++                messages, escape, _make_escape(assistant_tokens_re, nonce)
++            )
++            conversation = _add_updated_tool_schemas(conversation, tools)
++            # As in deepseek-recipe, deferred tools load through tool search.
++            listed = [_tool_schema(t) for t in tools or [] if not _is_deferred(t)]
++            if tools and not listed:
++                raise ValueError(
++                    "At least one tool must have defer_loading=false; "
++                    "all tools cannot be deferred."
++                )
++            if listed:
++                system = next(
++                    (
++                        m
++                        for m in conversation
++                        if m["role"] == "system" and "updated_tools" not in m
++                    ),
++                    None,
++                )
+                 if system is None:
+                     system = {"role": "system", "content": ""}
+                     conversation.insert(0, system)
+-                system["tools"] = tools
++                system["tools"] = listed
++            # Tool definitions and the response format schema are plain text.
++            for message in conversation:
++                for key in ("tools", "updated_tools", "response_format"):
++                    if key in message:
++                        message[key] = _escape_deep(message[key], escape)
+ 
+             thinking = bool(kwargs.get("thinking") or kwargs.get("enable_thinking"))
+             if "thinking" not in kwargs and "enable_thinking" not in kwargs:
+@@ -90,15 +304,61 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
+                 thinking_mode="thinking" if thinking else "chat",
+                 drop_thinking=kwargs.get("drop_thinking", True),
+                 reasoning_effort=effort,
++                image_order=image_order,
++                add_generation_prompt=kwargs.get("add_generation_prompt", True),
++                continue_final_message=kwargs.get("continue_final_message", False),
+             )
+-            if kwargs.get("tokenize", True):
+-                tokenizer_kwargs = {
+-                    key: kwargs[key]
+-                    for key in ("truncation", "max_length")
+-                    if key in kwargs
+-                }
++            tokenizer_kwargs = {
++                key: kwargs[key]
++                for key in ("truncation", "max_length")
++                if key in kwargs
++            }
++            if nonce not in prompt:
++                if not kwargs.get("tokenize", True):
++                    return prompt
+                 return self.encode(prompt, add_special_tokens=False, **tokenizer_kwargs)
+-            return prompt
++
++            sentinel_re = re.compile(
++                f"{_ESCAPE_OPEN}{nonce}:(.*?){_ESCAPE_CLOSE}", re.DOTALL
++            )
++            # Tokenizing this text again would make the escaped tokens special.
++            if not kwargs.get("tokenize", True):
++                return sentinel_re.sub(lambda m: m.group(1), prompt)
++
++            # Added tokens outside the sentinels (even split parts) are special;
++            # the text between two of them is encoded whole, as in deepseek-recipe.
++            assert added_tokens_re is not None
++            regions: list[str] = []
++            special_ids: list[int] = []
++            run: list[str] = []
++            for index, part in enumerate(sentinel_re.split(prompt)):
++                if index % 2:
++                    run.append(part)
++                    continue
++                pos = 0
++                for m in added_tokens_re.finditer(part):
++                    run.append(part[pos : m.start()])
++                    regions.append("".join(run))
++                    run.clear()
++                    special_ids.append(added_vocab[m.group(0)])
++                    pos = m.end()
++                run.append(part[pos:])
++            regions.append("".join(run))
++            encodings = plain_tokenizer().encode_batch_fast(
++                regions, add_special_tokens=False
++            )
++            ids: list[int] = []
++            for encoding, special_id in zip(encodings, special_ids):
++                ids.extend(encoding.ids)
++                ids.append(special_id)
++            ids.extend(encodings[-1].ids)
++            max_length = tokenizer_kwargs.get("max_length")
++            if tokenizer_kwargs.get("truncation") and max_length is not None:
++                if getattr(self, "truncation_side", "right") == "left":
++                    ids = ids[max(len(ids) - max_length, 0) :]
++                else:
++                    ids = ids[:max_length]
++            return ids
+ 
+         def num_special_tokens_to_add(self) -> int:
+             return len(self.encode(""))
+@@ -116,6 +376,6 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
+ 
+ class DeepseekV41Tokenizer(TokenizerLike):
+     @classmethod
+-    def from_pretrained(cls, *args, **kwargs) -> HfTokenizer:
++    def from_pretrained(cls, *args, **kwargs) -> HfTokenizer:  # type: ignore[override]
+         tokenizer = TokenizersBackend.from_pretrained(*args, **kwargs)
+         return get_cached_tokenizer(get_deepseek_v41_tokenizer(tokenizer))
+diff --git a/vllm/tokenizers/deepseek_v41_encoding.py b/vllm/tokenizers/deepseek_v41_encoding.py
+index 5e4b822..7a0d12e 100644
+--- a/vllm/tokenizers/deepseek_v41_encoding.py
++++ b/vllm/tokenizers/deepseek_v41_encoding.py
+@@ -4,6 +4,13 @@
+ 
+ """Text encoding adapted from the DeepSeek V4.1 reference encoder.
+ 
++Differences from the reference:
++- `developer` messages are supported and render as user turns.
++- Images arrive as placeholders; deepseek_v41.py flattens content first.
++- Tool namespaces (`ns::name`) are not supported.
++- A system message's `updated_tools` renders as deepseek-recipe's
++  "### Updated Tool Schemas" (tool search results).
++
+ Message normalization and serving controls live in deepseek_v41.py.
+ """
+ 
+@@ -85,14 +92,11 @@ def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+ 
+         if role == "tool":
+             # Convert tool message to a user message with tool_result block
+-            # 1017 reference: structured tool content (content_blocks) wins over a non-string content
+-            content = msg.get("content", "")
+-            if msg.get("content_blocks") and not isinstance(msg.get("content"), str):
+-                content = msg["content_blocks"]
+             tool_block = {
+                 "type": "tool_result",
+                 "tool_use_id": msg.get("tool_call_id", ""),
+-                "content": content,
++                "content": msg.get("content", ""),
++                "_image_indices": msg.get("_image_indices", []),
+             }
+             # Merge into previous message if it's already a user (merged tool)
+             if (
+@@ -111,10 +115,13 @@ def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+         elif role == "user":
+             content_blocks = msg.get("content_blocks")
+             if content_blocks is None:
+-                content = msg.get("content", "")
+-                content_blocks = (
+-                    content if isinstance(content, list) else [{"type": "text", "text": content}]
+-                )
++                content_blocks = [
++                    {
++                        "type": "text",
++                        "text": msg.get("content", ""),
++                        "_image_indices": msg.get("_image_indices", []),
++                    }
++                ]
+             if (
+                 merged
+                 and merged[-1].get("role") == "user"
+@@ -261,6 +268,29 @@ def render_tools(tools: List[Dict[str, Union[str, Dict[str, Any]]]]) -> str:
+     )
+ 
+ 
++def parse_tool_call_arguments(arguments: Any) -> Dict[str, Any]:
++    """Parse tool call arguments into the dict the encoder renders.
++
++    Tolerates JSON strings, including double-encoded ones, and wraps anything
++    that is not an object as {"arguments": <original value>}. The V4.1 tokenizer
++    escapes the keys and strings of the result before rendering, with this same
++    function.
++    """
++    parsed = arguments
++    if not isinstance(parsed, dict):
++        for _ in range(2):
++            if isinstance(parsed, str):
++                try:
++                    parsed = json.loads(parsed)
++                except Exception:
++                    break
++            else:
++                break
++        if not isinstance(parsed, dict):
++            parsed = {"arguments": arguments}
++    return parsed
++
++
+ def encode_arguments_to_dsml(tool_call: Dict[str, Any]) -> str:
+     """Encode tool call arguments into V4.1 DSML parameter format."""
+     p_dsml_template = (
+@@ -269,19 +299,7 @@ def encode_arguments_to_dsml(tool_call: Dict[str, Any]) -> str:
+     )
+     P_dsml_strs = []
+ 
+-    arguments = tool_call["arguments"]
+-    if not isinstance(arguments, dict):
+-        # Tolerate JSON strings, including double-encoded ones.
+-        for _ in range(2):
+-            if isinstance(arguments, str):
+-                try:
+-                    arguments = json.loads(arguments)
+-                except Exception:
+-                    break
+-            else:
+-                break
+-        if not isinstance(arguments, dict):
+-            arguments = {"arguments": tool_call["arguments"]}
++    arguments = parse_tool_call_arguments(tool_call["arguments"])
+ 
+     for k, v in arguments.items():
+         P_dsml_strs.append(
+@@ -303,16 +321,16 @@ def find_last_user_index(messages: List[Dict[str, Any]]) -> int:
+ 
+     V4.1 supports mid-conversation system messages, which count as user
+     messages for the purposes of the assistant generation header.
++    User messages containing only tool results do not start a new turn.
+     """
+     last_user_index = -1
+     for idx in range(len(messages) - 1, -1, -1):
+         role = messages[idx].get("role")
+         if role in ["user", "developer"] or (role == "system" and idx > 0):
+-            # DeepSeek-V4.1-Flash reference (1017): user messages that only carry tool results do not
+-            # start a new turn, so the reasoning of an agent's tool loop is kept.
+             content_blocks = messages[idx].get("content_blocks")
+             if content_blocks and not any(
+-                block.get("type") in ("text", "image", "image_url") for block in content_blocks
++                block.get("type") in ("text", "image", "image_url")
++                for block in content_blocks
+             ):
+                 continue
+             last_user_index = idx
+@@ -326,6 +344,9 @@ def render_message(
+     thinking_mode: str,
+     drop_thinking: bool = True,
+     reasoning_effort: Union[str, int, None] = None,
++    image_order: Optional[List[int]] = None,
++    add_generation_prompt: bool = True,
++    continue_final_message: bool = False,
+ ) -> str:
+     """
+     Render a single message at the given index into its V4.1 encoded string form.
+@@ -344,7 +365,17 @@ def render_message(
+     response_format = msg.get("response_format")
+     tool_calls = msg.get("tool_calls")
+     reasoning_content = msg.get("reasoning_content")
+-    wo_eos = msg.get("wo_eos", False)
++    is_last = index == len(messages) - 1
++    wo_eos = msg.get("wo_eos", False) or (is_last and continue_final_message)
++
++    # Collect source indices only from content that survives preprocessing.
++    if image_order is not None:
++        if role == "user" and msg.get("content_blocks"):
++            for block in msg["content_blocks"]:
++                if block.get("type") in ("text", "tool_result"):
++                    image_order.extend(block.get("_image_indices", []))
++        else:
++            image_order.extend(msg.get("_image_indices", []))
+ 
+     if tools:
+         tools = tools_from_openai_format(tools)
+@@ -371,6 +402,11 @@ def render_message(
+         prompt += system_msg_template.format(content=content or "")
+         if tools:
+             prompt += "\n\n" + render_tools(tools)
++        if msg.get("updated_tools"):
++            schemas = tools_from_openai_format(msg["updated_tools"])
++            prompt += "\n\n### Updated Tool Schemas\n\n" + "\n".join(
++                to_json(t) for t in schemas
++            )
+         if response_format:
+             prompt += "\n\n" + response_format_template.format(
+                 schema=to_json(response_format)
+@@ -460,6 +496,14 @@ def render_message(
+                 thinking_part = (
+                     thinking_template.format(reasoning_content=rc) + thinking_end_token
+                 )
++                if (
++                    is_last
++                    and continue_final_message
++                    and rc
++                    and not summary_content
++                    and not tc_content
++                ):
++                    thinking_part = rc
+             else:
+                 thinking_part = ""
+ 
+@@ -476,7 +520,11 @@ def render_message(
+                 tool_calls=tc_content,
+             )
+     else:
+-        raise NotImplementedError(f"Unknown role: {role}")
++        raise ValueError(f"Invalid role: {role}")
++
++    # Historical assistant separators are needed even without a generation prompt.
++    if is_last and not add_generation_prompt:
++        return prompt
+ 
+     # Append transition tokens based on what follows
+     if index + 1 < len(messages) and messages[index + 1].get("role") not in [
+@@ -506,8 +554,11 @@ def render_message(
+             )
+             prompt += task_sp_token
+ 
+-    elif messages[index].get("role") in ["user", "developer"] or (
+-        messages[index].get("role") == "system" and index > 0
++    elif (
++        messages[index].get("role") in ["user", "developer"]
++        or (messages[index].get("role") == "system" and index > 0)
++        # A final assistant message left open by wo_eos is not followed by a turn.
++        or (is_last and role == "assistant" and not wo_eos)
+     ):
+         # Normal generation: append Assistant + thinking token
+         # (mid-conversation system messages also trigger the assistant header)
+@@ -551,8 +602,18 @@ def encode_messages(
+     drop_thinking: bool = True,
+     add_default_bos_token: bool = True,
+     reasoning_effort: Union[str, int, None] = None,
++    image_order: Optional[List[int]] = None,
++    add_generation_prompt: bool = True,
++    continue_final_message: bool = False,
+ ) -> str:
+     """Encode preprocessed (text-only) messages into the V4.1 prompt format."""
++    if continue_final_message:
++        if not messages or messages[-1].get("role") != "assistant":
++            raise ValueError(
++                "continue_final_message requires a final assistant message"
++            )
++        add_generation_prompt = False
++
+     context = context if context else []
+ 
+     # Preprocess: merge tool messages and sort tool results
+@@ -586,6 +647,9 @@ def encode_messages(
+             thinking_mode=thinking_mode,
+             drop_thinking=effective_drop_thinking,
+             reasoning_effort=reasoning_effort,
++            image_order=image_order,
++            add_generation_prompt=add_generation_prompt,
++            continue_final_message=continue_final_message,
+         )
+ 
+     return prompt

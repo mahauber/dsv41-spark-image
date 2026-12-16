@@ -72,6 +72,7 @@ jobs:
           github-token: ${{ github.token }}
       - run: sha256sum wheels/*.whl | tee -a "$GITHUB_STEP_SUMMARY"
       - run: docker build --progress=plain --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$IMAGE:$GITHUB_SHA" .
+      - run: hack/test-image.sh "$IMAGE:$GITHUB_SHA"
       - id: push
         env:
           GH_TOKEN: ${{ github.token }}

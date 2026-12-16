@@ -28,6 +28,9 @@ RUN cd "$SITE" \
 COPY manifest/v32-sources.sha256 /opt/dsv41/
 RUN cd "$SITE" && sha256sum --quiet -c /opt/dsv41/v32-sources.sha256
 
+COPY patches/ /opt/dsv41/backports/
+RUN cd "$SITE" && for p in /opt/dsv41/backports/*.patch; do git apply -p1 "$p"; done
+
 ENV TORCH_EXTENSIONS_DIR=/opt/torch_extensions
 RUN python3 -c "from vllm.models.deepseek_v41.common.engram import _load_engram_disk_ext as load; print(load().EngramDiskTable)" \
  && python3 -c "import torch, exllamav3_ext, importlib.metadata as m; assert m.version('exllamav3') == '1.6.4'; assert 'exl3_moe' in [e.name for e in m.entry_points(group='vllm.general_plugins')]"
