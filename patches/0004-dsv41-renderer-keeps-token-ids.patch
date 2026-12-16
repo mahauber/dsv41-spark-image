@@ -1,0 +1,29 @@
+diff --git a/vllm/renderers/deepseek_v4.py b/vllm/renderers/deepseek_v4.py
+index 470e21f..7d97c4a 100644
+--- a/vllm/renderers/deepseek_v4.py
++++ b/vllm/renderers/deepseek_v4.py
+@@ -92,3 +92,11 @@ class DeepseekV4Renderer(BaseRenderer[DeepseekV4Tokenizer]):
+             prompt["multi_modal_uuids"] = mm_uuids
+ 
+         return conversation, prompt
++
++
++class DeepseekV41Renderer(DeepseekV4Renderer):
++    def _apply_chat_template(self, *args, **kwargs):
++        # A caller's tokenize=False would return text that the engine tokenizes
++        # again, making reserved tokens in client text special.
++        kwargs["tokenize"] = True
++        return super()._apply_chat_template(*args, **kwargs)
+diff --git a/vllm/renderers/registry.py b/vllm/renderers/registry.py
+index 740c202..f4fc452 100644
+--- a/vllm/renderers/registry.py
++++ b/vllm/renderers/registry.py
+@@ -23,7 +23,7 @@ _VLLM_RENDERERS = {
+     "cohere": ("cohere", "CohereRenderer"),
+     "deepseek_v32": ("deepseek_v32", "DeepseekV32Renderer"),
+     "deepseek_v4": ("deepseek_v4", "DeepseekV4Renderer"),
+-    "deepseek_v41": ("deepseek_v4", "DeepseekV4Renderer"),
++    "deepseek_v41": ("deepseek_v4", "DeepseekV41Renderer"),
+     "hf": ("hf", "HfRenderer"),
+     "kimi_audio": ("hf", "HfRenderer"),
+     "kimi_k3": ("kimi_k3", "KimiK3Renderer"),

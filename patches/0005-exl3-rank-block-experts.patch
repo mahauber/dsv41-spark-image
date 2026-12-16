@@ -1,0 +1,23 @@
+diff --git a/vllm_exl3_moe/bank.py b/vllm_exl3_moe/bank.py
+index dc0a46d..8cae613 100644
+--- a/vllm_exl3_moe/bank.py
++++ b/vllm_exl3_moe/bank.py
+@@ -96,11 +96,15 @@ class Exl3Bank:
+             k = b.k_gu if gate_up else b.k_d
+             rows, cols = (self.hidden, self.inter_full) if gate_up else (self.inter_full, self.hidden)
+             want = trellis_shape(rows, cols, k)
+-            if tuple(w.shape) != want or w.dtype != torch.int16:
++            rank_blocks = (self.tp_size, *trellis_shape(self.hidden, self.inter_local, k))
++            if gate_up and tuple(w.shape) == rank_blocks and w.dtype == torch.int16:
++                src = w[self.tp_rank]
++            elif tuple(w.shape) != want or w.dtype != torch.int16:
+                 raise ValueError(f"expert {e} {proj}.trellis: got {tuple(w.shape)} {w.dtype}; the plan's "
+                                  f"K={k} means {want} int16 (plan and checkpoint disagree)")
+-            a, z = sl.trellis_range
+-            src = w.narrow(sl.trellis_dim, a, z - a)
++            else:
++                a, z = sl.trellis_range
++                src = w.narrow(sl.trellis_dim, a, z - a)
+             if proj == PROJ_GATE:
+                 off, n = bl.off_w1[p], bl.words_w1[p]
+             elif proj == PROJ_UP:
