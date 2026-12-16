@@ -18,6 +18,6 @@ SUMS
 chmod 755 "$work"
 
 docker run --rm -v "$PWD/tests:/tests:ro" -v "$work:/model:ro" -w /tests \
-  -e DSV41_MODEL_DIR=/model -e PYTHONPATH=/tests -e PYTHONDONTWRITEBYTECODE=1 \
+  -e DSV41_MODEL_DIR=/model -e PYTHONPATH=/tests -e PYTHONDONTWRITEBYTECODE=1 -e VLLM_TARGET_DEVICE=cpu \
   --entrypoint bash "$image" \
   -c 'python3 -m pip install -q pytest==9.0.2 && python3 -m pytest -q -p no:cacheprovider test_dsv41_backports.py'
