@@ -1,0 +1,199 @@
+diff --git a/vllm/tokenizers/deepseek_v41.py b/vllm/tokenizers/deepseek_v41.py
+index 57c4d95..ce607ed 100644
+--- a/vllm/tokenizers/deepseek_v41.py
++++ b/vllm/tokenizers/deepseek_v41.py
+@@ -4,7 +4,11 @@
+ import copy
+ import functools
+ import json
++import os
++import threading
+ import uuid
++from array import array
++from collections import OrderedDict
+ from collections.abc import Callable, Iterator
+ from typing import Any
+ 
+@@ -47,6 +51,49 @@ _ASSISTANT_SPECIAL_TOKENS = frozenset(
+ )
+ 
+ 
++class _RegionCache:
++    """Thread-safe LRU of the token ids of prompt regions, bounded by estimated bytes."""
++
++    def __init__(self, budget: int) -> None:
++        self._budget = budget
++        self._used = 0
++        self._ids: OrderedDict[str, array] = OrderedDict()
++        self._lock = threading.Lock()
++
++    @staticmethod
++    def _cost(region: str, ids: array) -> int:
++        return 4 * len(region) + 4 * len(ids) + 160
++
++    def encode(
++        self, regions: list[str], encode_batch: Callable[[list[str]], list[Any]]
++    ) -> list[array]:
++        """The ids of each region; `encode_batch` gets only the regions not cached."""
++        known: dict[str, array] = {}
++        with self._lock:
++            for region in regions:
++                ids = self._ids.get(region)
++                if ids is not None:
++                    self._ids.move_to_end(region)
++                    known[region] = ids
++        missing = [r for r in dict.fromkeys(regions) if r not in known]
++        if missing:
++            new = {
++                region: array("I", encoding.ids)
++                for region, encoding in zip(missing, encode_batch(missing))
++            }
++            known.update(new)
++            with self._lock:
++                for region, ids in new.items():
++                    cost = self._cost(region, ids)
++                    if region in self._ids or cost > self._budget // 4:
++                        continue
++                    self._ids[region] = ids
++                    self._used += cost
++                while self._used > self._budget:
++                    self._used -= self._cost(*self._ids.popitem(last=False))
++        return [known[region] for region in regions]
++
++
+ def _make_escape(
+     added_tokens_re: re.Pattern[str] | None, nonce: str
+ ) -> Callable[[Any], Any]:
+@@ -222,6 +269,10 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
+         [t for t in added_vocab if t not in _ASSISTANT_SPECIAL_TOKENS]
+     )
+ 
++    region_cache = _RegionCache(
++        int(os.environ.get("VLLM_DSV41_SEGMENT_CACHE_MB", "64")) << 20
++    )
++
+     @functools.cache
+     def plain_tokenizer() -> tokenizers.Tokenizer:
+         # A copy of the backend without the added vocabulary, so reserved
+@@ -313,10 +364,8 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
+                 for key in ("truncation", "max_length")
+                 if key in kwargs
+             }
+-            if nonce not in prompt:
+-                if not kwargs.get("tokenize", True):
+-                    return prompt
+-                return self.encode(prompt, add_special_tokens=False, **tokenizer_kwargs)
++            if nonce not in prompt and not kwargs.get("tokenize", True):
++                return prompt
+ 
+             sentinel_re = re.compile(
+                 f"{_ESCAPE_OPEN}{nonce}:(.*?){_ESCAPE_CLOSE}", re.DOTALL
+@@ -344,14 +393,17 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
+                     pos = m.end()
+                 run.append(part[pos:])
+             regions.append("".join(run))
+-            encodings = plain_tokenizer().encode_batch_fast(
+-                regions, add_special_tokens=False
++            region_ids = region_cache.encode(
++                regions,
++                functools.partial(
++                    plain_tokenizer().encode_batch_fast, add_special_tokens=False
++                ),
+             )
+             ids: list[int] = []
+-            for encoding, special_id in zip(encodings, special_ids):
+-                ids.extend(encoding.ids)
++            for encoded, special_id in zip(region_ids, special_ids):
++                ids.extend(encoded)
+                 ids.append(special_id)
+-            ids.extend(encodings[-1].ids)
++            ids.extend(region_ids[-1])
+             max_length = tokenizer_kwargs.get("max_length")
+             if tokenizer_kwargs.get("truncation") and max_length is not None:
+                 if getattr(self, "truncation_side", "right") == "left":
+diff --git a/vllm/tokenizers/deepseek_v41_encoding.py b/vllm/tokenizers/deepseek_v41_encoding.py
+index 7a0d12e..d42c8de 100644
+--- a/vllm/tokenizers/deepseek_v41_encoding.py
++++ b/vllm/tokenizers/deepseek_v41_encoding.py
+@@ -87,7 +87,6 @@ def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+     merged: List[Dict[str, Any]] = []
+ 
+     for msg in messages:
+-        msg = copy.deepcopy(msg)
+         role = msg.get("role")
+ 
+         if role == "tool":
+@@ -131,8 +130,8 @@ def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+                 merged[-1]["content_blocks"].extend(content_blocks)
+             else:
+                 # Preserve structured content and all message-level metadata.
+-                new_msg = msg
+-                new_msg["content_blocks"] = content_blocks
++                new_msg = dict(msg)
++                new_msg["content_blocks"] = list(content_blocks)
+                 merged.append(new_msg)
+         else:
+             merged.append(msg)
+@@ -347,9 +346,12 @@ def render_message(
+     image_order: Optional[List[int]] = None,
+     add_generation_prompt: bool = True,
+     continue_final_message: bool = False,
++    last_user_idx: Optional[int] = None,
+ ) -> str:
+     """
+     Render a single message at the given index into its V4.1 encoded string form.
++
++    `last_user_idx`, when given, must equal `find_last_user_index(messages)`.
+     """
+     assert 0 <= index < len(messages)
+     assert thinking_mode in ["chat", "thinking"], (
+@@ -357,7 +359,8 @@ def render_message(
+     )
+ 
+     msg = messages[index]
+-    last_user_idx = find_last_user_index(messages)
++    if last_user_idx is None:
++        last_user_idx = find_last_user_index(messages)
+ 
+     role = msg.get("role")
+     content = msg.get("content")
+@@ -625,7 +628,7 @@ def encode_messages(
+ 
+     full_messages = context + messages
+ 
+-    prompt = bos_token if add_default_bos_token and len(context) == 0 else ""
++    parts = [bos_token] if add_default_bos_token and len(context) == 0 else []
+ 
+     # Resolve drop_thinking: if any message has tools defined, don't drop thinking
+     effective_drop_thinking = drop_thinking
+@@ -640,16 +643,20 @@ def encode_messages(
+         num_to_render = len(messages)
+         context_len = len(context)
+ 
++    last_user_idx = find_last_user_index(full_messages)
+     for idx in range(num_to_render):
+-        prompt += render_message(
+-            idx + context_len,
+-            full_messages,
+-            thinking_mode=thinking_mode,
+-            drop_thinking=effective_drop_thinking,
+-            reasoning_effort=reasoning_effort,
+-            image_order=image_order,
+-            add_generation_prompt=add_generation_prompt,
+-            continue_final_message=continue_final_message,
++        parts.append(
++            render_message(
++                idx + context_len,
++                full_messages,
++                thinking_mode=thinking_mode,
++                drop_thinking=effective_drop_thinking,
++                reasoning_effort=reasoning_effort,
++                image_order=image_order,
++                add_generation_prompt=add_generation_prompt,
++                continue_final_message=continue_final_message,
++                last_user_idx=last_user_idx,
++            )
+         )
+ 
+-    return prompt
++    return "".join(parts)

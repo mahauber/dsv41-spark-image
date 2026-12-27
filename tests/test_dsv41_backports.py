@@ -4,6 +4,7 @@ import os
 import subprocess
 import time
 import urllib.request
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -12,7 +13,7 @@ from transformers import PreTrainedTokenizerFast
 from reference import encoding_1214 as reference
 from vllm.parser.deepseek_v41 import deepseek_v41_config
 from vllm.parser.engine.incremental_lexer import IncrementalLexer
-from vllm.tokenizers.deepseek_v41 import get_deepseek_v41_tokenizer
+from vllm.tokenizers.deepseek_v41 import _RegionCache, get_deepseek_v41_tokenizer
 from vllm_exl3_moe.bank import Exl3Bank
 from vllm_exl3_moe.plan import Exl3MoEPlan
 
@@ -195,6 +196,78 @@ def test_final_assistant_message_can_be_continued(served):
 
 def test_empty_content_list(served):
     assert served.apply_chat_template([{"role": "user", "content": []}], tokenize=False)
+
+
+def agent_loop(turns):
+    messages = [TOOL_LOOP[0], {"role": "user", "content": f"Fix it. {CONTROL}"}]
+    for turn in range(turns):
+        messages += [
+            {
+                "role": "assistant",
+                "reasoning_content": f"Read file {turn}.",
+                "content": "",
+                "tool_calls": [call(f"c{turn}", "read", {"path": f"src/{turn}.py"})],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": f"c{turn}",
+                "content": f"{turn}: {CONTROL if turn % 7 == 0 else ''}\n" + f"x = {turn}\n" * 100,
+            },
+        ]
+        if turn % 5 == 4:
+            messages += [{"role": "assistant", "content": "Done."}, {"role": "user", "content": "Go on."}]
+    return messages
+
+
+@pytest.mark.parametrize("cache_mb", ["64", "0"])
+@pytest.mark.parametrize("with_tools", [True, False])
+def test_growing_conversation_matches_the_reference(base, monkeypatch, cache_mb, with_tools):
+    monkeypatch.setenv("VLLM_DSV41_SEGMENT_CACHE_MB", cache_mb)
+    tokenizer = get_deepseek_v41_tokenizer(base)
+    tools = TOOLS if with_tools else None
+    messages = agent_loop(30)
+    original = copy.deepcopy(messages)
+    ends = [i + 1 for i, m in enumerate(messages) if m["role"] in ("user", "tool")]
+    for end in [*ends, *ends[::-3]]:
+        ids = tokenizer.apply_chat_template(messages[:end], tools=tools)
+        assert ids == reference_ids(base, messages[:end], tools, True, "high")
+    assert messages == original
+
+
+def test_region_cache_encodes_only_new_regions_within_its_budget():
+    batches = []
+
+    def encode_batch(regions):
+        batches.append(regions)
+        return [SimpleNamespace(ids=[ord(c) for c in region]) for region in regions]
+
+    def encode(cache, *regions):
+        return [list(ids) for ids in cache.encode(list(regions), encode_batch)]
+
+    cache = _RegionCache(2000)
+    assert encode(cache, "a", "b", "a") == [[97], [98], [97]]
+    assert encode(cache, "a", "c") == [[97], [99]]
+    assert batches == [["a", "b"], ["c"]]
+
+    encode(cache, "x" * 1000)
+    encode(cache, *(str(n) for n in range(50)))
+    assert cache._used <= 2000
+    assert cache._used == sum(cache._cost(*item) for item in cache._ids.items())
+    assert "x" * 1000 not in cache._ids
+
+
+def test_next_step_of_a_long_tool_loop_is_measured(base, monkeypatch, capsys):
+    messages = agent_loop(500)
+    seconds = {}
+    for cache_mb in ("0", "64"):
+        monkeypatch.setenv("VLLM_DSV41_SEGMENT_CACHE_MB", cache_mb)
+        tokenizer = get_deepseek_v41_tokenizer(base)
+        tokenizer.apply_chat_template(messages[:-2], tools=TOOLS)
+        start = time.perf_counter()
+        ids = tokenizer.apply_chat_template(messages, tools=TOOLS)
+        seconds[cache_mb] = time.perf_counter() - start
+    with capsys.disabled():
+        print(f"\nnext step at {len(ids)} tokens, seconds by cache MB: {seconds}")
 
 
 def test_both_tool_call_openers_are_recognised():
