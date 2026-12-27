@@ -22,7 +22,7 @@ binary image they cannot trace. The image contains no model weights.
 published v32 image. The build fails when one of them differs. Compiled libraries are not
 compared, because compilers do not produce identical bytes on different machines.
 
-On top of v32, `patches/` adds fixes from newer vLLM releases and one loader change:
+On top of v32, `patches/` adds fixes from newer vLLM releases, one loader change and a faster prompt path:
 
 | Patch | Effect |
 |---|---|
@@ -31,6 +31,7 @@ On top of v32, `patches/` adds fixes from newer vLLM releases and one loader cha
 | `0003` | The output lexer runs in linear time (vLLM #69500) |
 | `0004` | The server hands the encoder's token IDs to the engine; without it `0001` does not protect requests |
 | `0005` | Routed experts stored as two rank halves load, as in [Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw](https://huggingface.co/Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw) |
+| `0006` | Long tool loops render in linear time and only new prompt parts are tokenized, after patch 0096 of [HeNryous/deepseek-v41-1017-dgx-spark](https://github.com/HeNryous/deepseek-v41-1017-dgx-spark). `VLLM_DSV41_SEGMENT_CACHE_MB` sets the cache size (default 64, 0 = off) |
 
 `hack/test-image.sh` starts vLLM's render server in the image and checks that HTTP requests
 produce the same token IDs as DeepSeek's reference in `tests/reference/` (MIT). Known gap: with thinking on, a reply that continues
